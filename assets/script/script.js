@@ -1,31 +1,6 @@
-const searchInput = document.getElementById("searchInput");
-const searchBtn = document.getElementById("searchBtn");
-const recipeContainer = document.getElementById("recipe-container");
-const recipeModal = document.getElementById("recipe-modal");
-const recipeDetailsContent = document.getElementById("recipe-details-content");
-const recipeCloseBtn = document.querySelector(".close-btn");
-const recomText = document.getElementById("recomText");
-const searchText = document.getElementById("searchText");
-
-const desktopTabCategories = document.getElementById("tab-categories");
-const desktopTabCuisines = document.getElementById("tab-cuisines");
-const desktopSidebarList = document.getElementById("sidebar-list");
-
-const mobileFilterTrigger = document.getElementById("mobile-filter-trigger");
-const mobileFilterBackdrop = document.getElementById("mobile-filter-backdrop");
-const mobileFilterSheet = document.getElementById("mobile-filter-sheet");
-const closeMobileFilters = document.getElementById("close-mobile-filters");
-const mobileTabCategories = document.getElementById("mobile-tab-categories");
-const mobileTabCuisines = document.getElementById("mobile-tab-cuisines");
-const mobileSidebarList = document.getElementById("mobile-sidebar-list");
-
-const paginationContainer = document.getElementById("pagination-container");
-
-const themeToggleBtn = document.getElementById("theme-toggle");
-const htmlElement = document.documentElement;
-
-const categories = [
-  "All",
+const $ = (selector) => document.querySelector(selector);
+const API_BASE = "https://www.themealdb.com/api/json/v1/1/";
+const fallbackCategories = [
   "Chicken",
   "Beef",
   "Lamb",
@@ -36,8 +11,12 @@ const categories = [
   "Starter",
   "Side",
   "Breakfast",
+  "Pasta",
+  "Pork",
+  "Miscellaneous",
+  "Goat",
 ];
-const cuisines = [
+const popularCuisines = [
   "Italian",
   "Spanish",
   "Greek",
@@ -51,603 +30,1361 @@ const cuisines = [
   "British",
   "Canadian",
   "Jamaican",
+  "Irish",
+  "Polish",
+  "Portuguese",
+  "Egyptian",
+  "Malaysian",
+  "Filipino",
 ];
+const fridgeStaples = [
+  "Chicken",
+  "Egg",
+  "Garlic",
+  "Tomato",
+  "Rice",
+  "Potatoes",
+  "Onion",
+  "Butter",
+  "Carrots",
+  "Beef",
+  "Mushrooms",
+  "Lemon",
+];
+const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ".split("");
 
-const categoryGroups = {
-  "DAILY FAVOURITES": ["All"],
-  "MEAT & POULTRY": ["Chicken", "Beef", "Lamb"],
-  "FROM THE SEA": ["Seafood"],
-  "PLANT BASED": ["Vegan", "Vegetarian"],
-  "SWEET TREATS": ["Dessert"],
-  "LIGHT BITES": ["Starter", "Side", "Breakfast"],
+let featured = collection[Math.floor(Math.random() * collection.length)];
+const home = [
+  ...collection.filter((meal) => meal.idMeal !== featured.idMeal),
+  featured,
+];
+const pageSize = 6;
+
+const apiCache = new Map();
+const inFlight = new Map();
+let categoryData = [];
+let allCategories = [...fallbackCategories];
+let allAreas = [...popularCuisines];
+let allIngredients = [];
+const ingredientMap = new Map();
+
+let meals = home;
+let page = 1;
+let request = 0;
+let detailRequest = 0;
+
+const state = {
+  mode: "browse",
+  category: "All",
+  cuisine: "",
+  query: "",
+  letter: "A",
+  fridgeExact: false,
 };
 
-const cuisineGroups = {
-  EUROPEAN: ["Italian", "Spanish", "Greek", "British"],
-  ASIAN: ["Chinese", "Japanese", "Thai", "Vietnamese"],
-  AMERICAN: ["Mexican", "Canadian", "Jamaican"],
-  "MIDDLE EASTERN": ["Turkish", "Moroccan"],
-};
+let fridge = [];
+try {
+  const saved = JSON.parse(localStorage.getItem("daily-dish-fridge") || "[]");
+  if (Array.isArray(saved))
+    fridge = saved.filter((item) => typeof item === "string" && item.trim());
+} catch {}
 
-let currentFilterMode = "categories";
-let selectedFilter = "All";
+function saveFridge() {
+  try {
+    localStorage.setItem("daily-dish-fridge", JSON.stringify(fridge));
+  } catch {}
+}
 
-let currentRecipes = [];
-let currentPage = 1;
-const recipesPerPage = 6;
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
 
-function matchCardHeight() {
-  const desktopSidebar = document.getElementById("desktop-sidebar");
-  const gridHeader = document.getElementById("grid-header");
-  if (!desktopSidebar) return;
+function ingredientThumbUrl(name, small = true) {
+  const encoded = encodeURIComponent(name.trim());
+  return `https://www.themealdb.com/images/ingredients/${encoded}${small ? "-small" : ""}.png`;
+}
 
-  if (window.innerWidth >= 768) {
-    const sidebarHeight = desktopSidebar.offsetHeight;
-    const headerHeight = gridHeader ? gridHeader.offsetHeight : 0;
+function makeThumb(name, className = "", size = 22) {
+  const img = document.createElement("img");
+  img.src = ingredientThumbUrl(name, true);
+  img.alt = "";
+  img.loading = "lazy";
+  img.width = size;
+  img.height = size;
+  if (className) img.className = className;
+  img.onerror = () => {
+    img.hidden = true;
+  };
+  return img;
+}
 
-    if (sidebarHeight > 0) {
-      const cardHeight = (sidebarHeight - headerHeight - 48) / 2;
-      if (cardHeight > 0) {
-        document.querySelectorAll(".card").forEach((card) => {
-          card.style.height = `${cardHeight}px`;
-        });
-        document.querySelectorAll(".recipe-skeleton").forEach((skeleton) => {
-          skeleton.style.height = `${cardHeight}px`;
-        });
-      }
+function photo(meal, className, lazy = false) {
+  const image = element("img", "", className);
+  image.src = meal.strMealThumb;
+  image.alt = "";
+  if (lazy) image.loading = "lazy";
+  return image;
+}
+
+function metadata(meal) {
+  return [meal.strCategory, meal.strArea].filter(Boolean).join("  ·  ");
+}
+
+async function fetchJson(endpoint) {
+  if (apiCache.has(endpoint)) return apiCache.get(endpoint);
+  if (inFlight.has(endpoint)) return inFlight.get(endpoint);
+  const promise = fetch(API_BASE + endpoint, {
+    signal: AbortSignal.timeout(10000),
+  })
+    .then(async (response) => {
+      if (!response.ok) throw new Error("Service unavailable");
+      const data = await response.json();
+      apiCache.set(endpoint, data);
+      return data;
+    })
+    .finally(() => inFlight.delete(endpoint));
+  inFlight.set(endpoint, promise);
+  return promise;
+}
+
+async function fetchMeals(endpoint) {
+  const data = await fetchJson(endpoint);
+  return Array.isArray(data.meals) ? data.meals : [];
+}
+
+function isInFridge(ingredientName) {
+  if (!fridge.length || !ingredientName) return false;
+  const target = ingredientName.toLowerCase();
+  return fridge.some((item) => {
+    const f = item.toLowerCase();
+    return target === f || target.includes(f) || f.includes(target);
+  });
+}
+
+function updateFridgeBadge() {
+  const badge = $("#fridge-count");
+  badge.textContent = String(fridge.length);
+  badge.hidden = fridge.length === 0;
+  $("#fridge-clear").hidden = fridge.length === 0;
+}
+
+function renderSkeletons() {
+  const cards = $("#cards");
+  cards.replaceChildren();
+  for (let i = 0; i < pageSize; i++) {
+    const skel = element("div", "", "skeleton-card");
+    skel.setAttribute("aria-hidden", "true");
+    skel.append(
+      element("div", "", "skeleton-thumb"),
+      element("div", "", "skeleton-line"),
+      element("div", "", "skeleton-line title"),
+    );
+    cards.append(skel);
+  }
+  $("#pages").replaceChildren();
+}
+
+function renderStatus(message, actionLabel, onAction) {
+  const status = $("#status");
+  status.replaceChildren();
+  if (!message && !actionLabel) return;
+  if (message) status.append(document.createTextNode(message + " "));
+  if (actionLabel && onAction) {
+    const btn = element("button", actionLabel);
+    btn.type = "button";
+    btn.onclick = onAction;
+    status.append(btn);
+  }
+}
+
+function render() {
+  const cards = $("#cards");
+  cards.replaceChildren();
+  const visible = meals.slice((page - 1) * pageSize, page * pageSize);
+  for (let i = 0; i < visible.length; i++) {
+    const meal = visible[i];
+    const card = element("button", "", "card");
+    card.type = "button";
+    const thumb = element("div", "", "thumb");
+    thumb.append(photo(meal, "", true));
+    if (Array.isArray(meal._matched) && meal._matched.length) {
+      const total = meal._totalFridge || fridge.length;
+      const isExact = meal._matched.length === total;
+      const badge = element(
+        "span",
+        isExact
+          ? `Exact match · ${meal._matched.length}/${total}`
+          : `${meal._matched.length}/${total} in fridge`,
+        isExact ? "match-badge exact" : "match-badge",
+      );
+      thumb.append(badge);
     }
-  } else {
-    document.querySelectorAll(".card").forEach((card) => {
-      card.style.height = "";
-    });
-    document.querySelectorAll(".recipe-skeleton").forEach((skeleton) => {
-      skeleton.style.height = "";
-    });
+    const title = element("div", meal.strMeal, "card-name");
+    const arrow = element("span", "↗");
+    arrow.setAttribute("aria-hidden", "true");
+    title.append(arrow);
+    card.append(thumb, element("p", metadata(meal), "eyebrow"), title);
+    if (Array.isArray(meal._matched) && meal._matched.length) {
+      card.append(
+        element("p", "Has: " + meal._matched.join(", "), "card-matched-note"),
+      );
+    }
+    card.onclick = () => openRecipe(meal);
+    cards.append(card);
   }
-}
-
-window.addEventListener("resize", matchCardHeight);
-
-if (
-  localStorage.getItem("theme") === "dark" ||
-  (!("theme" in localStorage) &&
-    window.matchMedia("(prefers-color-scheme: dark)").matches)
-) {
-  htmlElement.classList.add("dark");
-  themeToggleBtn.querySelector("i").className = "fa-solid fa-sun text-base";
-} else {
-  htmlElement.classList.remove("dark");
-  themeToggleBtn.querySelector("i").className = "fa-solid fa-moon text-base";
-}
-
-themeToggleBtn.addEventListener("click", () => {
-  if (htmlElement.classList.contains("dark")) {
-    htmlElement.classList.remove("dark");
-    localStorage.setItem("theme", "light");
-    themeToggleBtn.querySelector("i").className = "fa-solid fa-moon text-base";
-  } else {
-    htmlElement.classList.add("dark");
-    localStorage.setItem("theme", "dark");
-    themeToggleBtn.querySelector("i").className = "fa-solid fa-sun text-base";
-  }
-});
-
-function openModal() {
-  recipeModal.classList.remove("hidden");
-  recipeModal.offsetHeight;
-  recipeModal.classList.add("bg-slate-900/40", "dark:bg-slate-950/60");
-  const modalContent = recipeModal.querySelector(".modal-content");
-  modalContent.classList.add("scale-100", "opacity-100");
-  modalContent.classList.remove("scale-95", "opacity-0");
-}
-
-function closeModal() {
-  const modalContent = recipeModal.querySelector(".modal-content");
-  modalContent.classList.remove("scale-100", "opacity-100");
-  modalContent.classList.add("scale-95", "opacity-0");
-  recipeModal.classList.remove("bg-slate-900/40", "dark:bg-slate-950/60");
-  setTimeout(() => {
-    recipeModal.classList.add("hidden");
-  }, 300);
-}
-
-recipeModal.addEventListener("click", (e) => {
-  if (e.target === recipeModal) {
-    closeModal();
-  }
-});
-
-recipeCloseBtn.addEventListener("click", closeModal);
-
-function openMobileFiltersSheet() {
-  mobileFilterBackdrop.classList.remove("hidden");
-  mobileFilterBackdrop.offsetHeight;
-  mobileFilterBackdrop.classList.add("opacity-100");
-  mobileFilterBackdrop.classList.remove("opacity-0");
-  mobileFilterSheet.classList.add("bottom-sheet-active");
-  mobileFilterSheet.classList.remove("bottom-sheet-inactive");
-}
-
-function closeMobileFiltersSheet() {
-  mobileFilterBackdrop.classList.remove("opacity-100");
-  mobileFilterBackdrop.classList.add("opacity-0");
-  mobileFilterSheet.classList.remove("bottom-sheet-active");
-  mobileFilterSheet.classList.add("bottom-sheet-inactive");
-  setTimeout(() => {
-    mobileFilterBackdrop.classList.add("hidden");
-  }, 300);
-}
-
-mobileFilterTrigger.addEventListener("click", openMobileFiltersSheet);
-closeMobileFilters.addEventListener("click", closeMobileFiltersSheet);
-mobileFilterBackdrop.addEventListener("click", (e) => {
-  if (e.target === mobileFilterBackdrop) {
-    closeMobileFiltersSheet();
-  }
-});
-
-function renderSidebarFilters() {
-  desktopSidebarList.innerHTML = "";
-  mobileSidebarList.innerHTML = "";
-
-  const groups =
-    currentFilterMode === "categories" ? categoryGroups : cuisineGroups;
-
-  Object.entries(groups).forEach(([groupName, items]) => {
-    const createGroup = () => {
-      const groupContainer = document.createElement("div");
-      groupContainer.className = "flex flex-col gap-2";
-
-      const heading = document.createElement("h4");
-      heading.className =
-        "text-[10px] font-bold tracking-wider text-slate-400 dark:text-slate-550 uppercase px-3 mb-1 select-none";
-      heading.textContent = groupName;
-      groupContainer.appendChild(heading);
-
-      const listContainer = document.createElement("div");
-      listContainer.className = "flex flex-col gap-1";
-
-      items.forEach((item) => {
-        const btn = document.createElement("button");
-        const isActive = item === selectedFilter;
-
-        btn.className = isActive
-          ? "w-full flex items-center justify-between px-3 py-2 text-xs font-semibold rounded-xl bg-amber-500 text-white dark:text-slate-950 shadow-sm transition-all duration-200 cursor-pointer border-none outline-none"
-          : "w-full flex items-center justify-between px-3 py-2 text-xs font-medium rounded-xl text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-250 transition-all duration-200 cursor-pointer border-none outline-none";
-
-        btn.innerHTML = `
-                    <span>${item}</span>
-                    <i class="fa-solid ${isActive ? "fa-chevron-right text-[10px]" : "fa-angle-right text-slate-400 text-[10px]"}"></i>
-                `;
-
-        btn.addEventListener("click", () => {
-          selectedFilter = item;
-          renderSidebarFilters();
-          closeMobileFiltersSheet();
-          handleFilterSelect(item);
-        });
-
-        listContainer.appendChild(btn);
-      });
-
-      groupContainer.appendChild(listContainer);
-      return groupContainer;
+  const pages = $("#pages");
+  pages.replaceChildren();
+  const total = Math.ceil(meals.length / pageSize);
+  if (total <= 1) return;
+  function pageButton(label, delta) {
+    const button = element("button", label);
+    button.type = "button";
+    button.disabled = page + delta < 1 || page + delta > total;
+    button.onclick = () => {
+      page += delta;
+      render();
+      $("#recipes").scrollIntoView();
     };
+    return button;
+  }
+  pages.append(
+    pageButton("Previous", -1),
+    element("span", page + " / " + total),
+    pageButton("Next", 1),
+  );
+}
 
-    desktopSidebarList.appendChild(createGroup());
-    mobileSidebarList.appendChild(createGroup());
+function renderCategoriesGrid() {
+  const grid = $("#categories-grid");
+  grid.replaceChildren();
+  if (!categoryData.length) {
+    grid.append(element("p", "Loading categories…"));
+    return;
+  }
+  categoryData.forEach((cat, idx) => {
+    const card = element("button", "", "cat-card");
+    card.type = "button";
+    const img = element("img", "", "cat-thumb");
+    img.src = cat.strCategoryThumb;
+    img.alt = "";
+    img.loading = "lazy";
+    const heading = element("h3", cat.strCategory);
+    const arrow = element("span", "↗");
+    arrow.setAttribute("aria-hidden", "true");
+    heading.append(arrow);
+    const desc = element("p", cat.strCategoryDescription || "", "cat-desc");
+    card.append(img, heading, desc);
+    card.onclick = () => {
+      state.category = cat.strCategory;
+      state.query = "";
+      $("#query").value = "";
+      setMode("browse");
+    };
+    grid.append(card);
   });
-  matchCardHeight();
 }
 
-function handleFilterSelect(value) {
-  if (currentFilterMode === "categories") {
-    if (value === "All") {
-      recomText.style.display = "block";
-      searchText.innerHTML = "";
-      fetchFavMeals();
-    } else {
-      recomText.style.display = "none";
-      searchText.innerHTML = `
-                <h2 class="text-xl md:text-2xl font-serif font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                    <i class="fa-solid fa-filter text-amber-500 text-lg"></i>
-                    <span>Category: ${value}</span>
-                </h2>
-            `;
-      filterRecipes("c", value);
-    }
-  } else {
-    recomText.style.display = "none";
-    searchText.innerHTML = `
-            <h2 class="text-xl md:text-2xl font-serif font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <i class="fa-solid fa-filter text-amber-500 text-lg"></i>
-                <span>Cuisine: ${value}</span>
-            </h2>
-        `;
-    filterRecipes("a", value);
+function renderCategoryChips() {
+  const filters = $("#filters");
+  filters.replaceChildren();
+  for (const name of ["All", ...allCategories]) {
+    const button = element("button", name === "All" ? "All recipes" : name);
+    button.type = "button";
+    button.value = name;
+    button.setAttribute(
+      "aria-pressed",
+      String(!state.query && state.category === name),
+    );
+    button.onclick = () => {
+      state.category = name;
+      state.query = "";
+      $("#query").value = "";
+      browse();
+    };
+    filters.append(button);
   }
 }
 
-function switchFilterMode(mode) {
-  currentFilterMode = mode;
+function renderCuisineOptions(filterText = "") {
+  const container = $("#cuisine-options");
+  container.replaceChildren();
+  const term = filterText.trim().toLowerCase();
 
-  if (mode === "categories") {
-    desktopTabCategories.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all cursor-pointer bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 shadow-sm border-none outline-none";
-    desktopTabCuisines.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all cursor-pointer text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-400 border-none outline-none";
-
-    mobileTabCategories.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 shadow-sm border-none outline-none";
-    mobileTabCuisines.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all text-slate-400 dark:text-slate-500 border-none outline-none";
-
-    selectedFilter = "All";
-  } else {
-    desktopTabCategories.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all cursor-pointer text-slate-400 dark:text-slate-500 hover:text-slate-600 dark:hover:text-slate-400 border-none outline-none";
-    desktopTabCuisines.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all cursor-pointer bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 shadow-sm border-none outline-none";
-
-    mobileTabCategories.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all text-slate-400 dark:text-slate-500 border-none outline-none";
-    mobileTabCuisines.className =
-      "flex-1 text-center py-2 text-xs font-bold rounded-xl transition-all bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 shadow-sm border-none outline-none";
-
-    selectedFilter = cuisines[0];
+  function addOption(label, value) {
+    const option = element("button", label, "select-option");
+    option.type = "button";
+    option.setAttribute("role", "option");
+    option.dataset.value = value;
+    option.setAttribute("aria-selected", String(state.cuisine === value));
+    option.onclick = () => {
+      toggleCuisineMenu(false);
+      $("#cuisine").focus();
+      state.cuisine = value;
+      state.query = "";
+      $("#query").value = "";
+      if (state.mode === "categories") setMode("browse");
+      else if (state.mode === "fridge") runFridgeMatch();
+      else browse();
+    };
+    container.append(option);
   }
 
-  renderSidebarFilters();
-  handleFilterSelect(selectedFilter);
+  if (!term) addOption("All cuisines", "");
+  const popular = popularCuisines.filter(
+    (name) =>
+      allAreas.includes(name) && (!term || name.toLowerCase().includes(term)),
+  );
+  const others = allAreas.filter(
+    (name) =>
+      !popularCuisines.includes(name) &&
+      (!term || name.toLowerCase().includes(term)),
+  );
+
+  if (popular.length) {
+    container.append(element("div", "Popular", "select-group-label"));
+    popular.forEach((name) => addOption(name, name));
+  }
+  if (others.length) {
+    container.append(
+      element(
+        "div",
+        popular.length ? "More regions" : "Regions",
+        "select-group-label",
+      ),
+    );
+    others.forEach((name) => addOption(name, name));
+  }
+  if (!popular.length && !others.length && term) {
+    container.append(
+      element("div", "No matching cuisines", "select-group-label"),
+    );
+  }
 }
 
-desktopTabCategories.addEventListener("click", () =>
-  switchFilterMode("categories"),
-);
-desktopTabCuisines.addEventListener("click", () =>
-  switchFilterMode("cuisines"),
-);
-mobileTabCategories.addEventListener("click", () =>
-  switchFilterMode("categories"),
-);
-mobileTabCuisines.addEventListener("click", () => switchFilterMode("cuisines"));
+function setCuisineValue(value) {
+  $("#cuisine .select-label").textContent = value || "All cuisines";
+  $("#cuisine").dataset.active = value ? "true" : "false";
+  for (const option of $("#cuisine-options").querySelectorAll(
+    ".select-option",
+  )) {
+    option.setAttribute(
+      "aria-selected",
+      String(option.dataset.value === value),
+    );
+  }
+}
 
-function showSkeletons() {
-  paginationContainer.innerHTML = "";
-  recipeContainer.innerHTML = Array(6)
-    .fill(0)
-    .map(
-      () => `
-        <div class="recipe-skeleton bg-white dark:bg-slate-900 rounded-2xl border border-slate-150 dark:border-slate-800/80 overflow-hidden shadow-sm p-4 animate-pulse-slow shimmer-wrapper w-full max-w-lg flex flex-col">
-            <div class="flex-grow h-0 bg-slate-100 dark:bg-slate-800 rounded-xl"></div>
-            <div class="space-y-2 mt-4 shrink-0">
-                <div class="h-3 bg-slate-100 dark:bg-slate-800 rounded-full w-1/4"></div>
-                <div class="h-5 bg-slate-100 dark:bg-slate-800 rounded-full w-3/4"></div>
-                <div class="h-8 bg-slate-100 dark:bg-slate-800 rounded-xl w-full mt-4"></div>
-            </div>
-        </div>
-    `,
+function toggleCuisineMenu(open) {
+  const trigger = $("#cuisine");
+  const menu = $("#cuisine-menu");
+  const next = typeof open === "boolean" ? open : menu.hidden;
+  trigger.setAttribute("aria-expanded", String(next));
+  menu.hidden = !next;
+  if (next) {
+    $("#cuisine-search").value = "";
+    renderCuisineOptions("");
+    $("#cuisine-search").focus();
+  }
+}
+
+function renderFridgeBasket() {
+  const basket = $("#fridge-basket");
+  basket.replaceChildren();
+  for (const name of fridge) {
+    const chip = element("span", "", "fridge-chip");
+    chip.append(makeThumb(name), element("span", name));
+    const remove = element("button", "×");
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Remove " + name);
+    remove.onclick = () => {
+      fridge = fridge.filter(
+        (item) => item.toLowerCase() !== name.toLowerCase(),
+      );
+      saveFridge();
+      renderFridgeBasket();
+      renderFridgeStaples();
+      updateFridgeBadge();
+      if (state.mode === "fridge") runFridgeMatch();
+    };
+    chip.append(remove);
+    basket.append(chip);
+  }
+  updateFridgeBadge();
+}
+
+function renderFridgeStaples() {
+  const wrap = $("#fridge-staples");
+  wrap.replaceChildren();
+  for (const name of fridgeStaples) {
+    const active = fridge.some(
+      (item) => item.toLowerCase() === name.toLowerCase(),
+    );
+    const btn = element("button", "", "staple-chip");
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(active));
+    btn.append(makeThumb(name), element("span", name));
+    btn.onclick = () => {
+      if (active) {
+        fridge = fridge.filter(
+          (item) => item.toLowerCase() !== name.toLowerCase(),
+        );
+      } else {
+        fridge = [...fridge, name];
+      }
+      saveFridge();
+      renderFridgeBasket();
+      renderFridgeStaples();
+      if (state.mode === "fridge") runFridgeMatch();
+    };
+    wrap.append(btn);
+  }
+}
+
+function addFridgeIngredient(rawName) {
+  const clean = rawName.trim();
+  if (!clean) return;
+  const canonical =
+    ingredientMap.get(clean.toLowerCase())?.strIngredient || clean;
+  if (!fridge.some((item) => item.toLowerCase() === canonical.toLowerCase())) {
+    fridge = [...fridge, canonical];
+    saveFridge();
+  }
+  $("#fridge-input").value = "";
+  $("#fridge-suggestions").hidden = true;
+  $("#fridge-input").setAttribute("aria-expanded", "false");
+  renderFridgeBasket();
+  renderFridgeStaples();
+  if (state.mode === "fridge") runFridgeMatch();
+}
+
+function renderFridgeSuggestions(term) {
+  const list = $("#fridge-suggestions");
+  list.replaceChildren();
+  const q = term.trim().toLowerCase();
+  if (!q) {
+    list.hidden = true;
+    $("#fridge-input").setAttribute("aria-expanded", "false");
+    return;
+  }
+  const source = allIngredients.length
+    ? allIngredients.map((i) => i.strIngredient)
+    : fridgeStaples;
+  const matches = source
+    .filter(
+      (name) =>
+        name.toLowerCase().includes(q) &&
+        !fridge.some((f) => f.toLowerCase() === name.toLowerCase()),
     )
-    .join("");
-  matchCardHeight();
+    .sort((a, b) => {
+      const aStarts = a.toLowerCase().startsWith(q) ? 0 : 1;
+      const bStarts = b.toLowerCase().startsWith(q) ? 0 : 1;
+      return aStarts - bStarts || a.localeCompare(b);
+    })
+    .slice(0, 10);
+
+  if (!matches.length) {
+    list.hidden = true;
+    $("#fridge-input").setAttribute("aria-expanded", "false");
+    return;
+  }
+  for (const name of matches) {
+    const li = document.createElement("li");
+    const btn = element("button", "", "fridge-suggestion");
+    btn.type = "button";
+    btn.setAttribute("role", "option");
+    btn.append(makeThumb(name), element("span", name));
+    btn.onclick = () => {
+      addFridgeIngredient(name);
+      $("#fridge-input").focus();
+    };
+    li.append(btn);
+    list.append(li);
+  }
+  list.hidden = false;
+  $("#fridge-input").setAttribute("aria-expanded", "true");
 }
 
-function showErrorState(retryAction, retryParam = null) {
-  paginationContainer.innerHTML = "";
-  recipeContainer.innerHTML = `
-        <div class="col-span-full py-12 flex flex-col items-center justify-center text-center w-full">
-            <div class="w-16 h-16 bg-red-50 dark:bg-slate-900 text-red-500 rounded-full flex items-center justify-center mb-4 text-2xl border border-red-100/50 dark:border-slate-800">
-                <i class="fa-solid fa-circle-exclamation"></i>
-            </div>
-            <h3 class="text-lg font-serif font-bold text-slate-800 dark:text-slate-200 mb-1">Failed to load recipes</h3>
-            <p class="text-sm text-slate-500 dark:text-slate-400 max-w-xs mb-4">Please check your network connection and try again.</p>
-            <button id="retry-btn" class="px-6 py-2.5 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-white font-semibold rounded-full shadow-md active:scale-95 transition-all cursor-pointer border-none outline-none">
-                Try Again
-            </button>
-        </div>
-    `;
-  const retryBtn = document.getElementById("retry-btn");
-  if (retryBtn) {
-    retryBtn.addEventListener("click", () => {
-      if (retryAction === "fetchFavMeals") {
-        fetchFavMeals();
-      } else if (retryAction === "filterRecipes") {
-        filterRecipes(retryParam.param, retryParam.value);
-      } else if (retryAction === "fetchRecipes") {
-        fetchRecipes(retryParam);
+function renderAZBar() {
+  const wrap = $("#az-letters");
+  wrap.replaceChildren();
+  for (const letter of letters) {
+    const btn = element("button", letter, "az-btn");
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", String(state.letter === letter));
+    btn.onclick = () => {
+      state.letter = letter;
+      renderAZBar();
+      runAZBrowse();
+    };
+    wrap.append(btn);
+  }
+}
+
+function resetFilters() {
+  state.category = "All";
+  state.cuisine = "";
+  state.query = "";
+  $("#query").value = "";
+  $("#clear-search").hidden = true;
+  browse();
+}
+
+function setMode(nextMode) {
+  state.mode = nextMode;
+  for (const tab of document.querySelectorAll(".mode-tab")) {
+    tab.setAttribute("aria-selected", String(tab.dataset.mode === nextMode));
+  }
+  $("#filters").hidden = nextMode !== "browse";
+  $("#fridge-panel").hidden = nextMode !== "fridge";
+  $("#az-panel").hidden = nextMode !== "az";
+  $("#categories-grid").hidden = nextMode !== "categories";
+  $("#cards").hidden = nextMode === "categories";
+  $("#pages").hidden = nextMode === "categories";
+  $("#cuisine-select").hidden = nextMode === "categories" || nextMode === "az";
+
+  if (nextMode === "categories") {
+    $("#section-title").textContent = "Browse categories";
+    renderStatus("");
+    renderCategoriesGrid();
+  } else if (nextMode === "fridge") {
+    $("#section-title").textContent = "From your fridge";
+    renderFridgeBasket();
+    renderFridgeStaples();
+    runFridgeMatch();
+  } else if (nextMode === "az") {
+    renderAZBar();
+    runAZBrowse();
+  } else {
+    browse();
+  }
+}
+
+async function runAZBrowse() {
+  const id = ++request;
+  page = 1;
+  const letter = state.letter;
+  $("#section-title").textContent = `Starting with “${letter}”`;
+  renderSkeletons();
+  renderStatus(`Loading recipes starting with ${letter}…`);
+  try {
+    const results = await fetchMeals(
+      "search.php?f=" + encodeURIComponent(letter.toLowerCase()),
+    );
+    if (id !== request || state.mode !== "az") return;
+    meals = results.map(
+      (meal) => collection.find((item) => item.idMeal === meal.idMeal) || meal,
+    );
+    renderStatus(
+      meals.length
+        ? `${meals.length} ${meals.length === 1 ? "recipe" : "recipes"} starting with ${letter}.`
+        : `No recipes start with “${letter}”. Try another letter.`,
+    );
+  } catch {
+    if (id !== request || state.mode !== "az") return;
+    meals = home.filter((m) => m.strMeal.toUpperCase().startsWith(letter));
+    renderStatus(
+      meals.length
+        ? "Showing local matches."
+        : "The recipe service is unavailable.",
+      "Try again",
+      runAZBrowse,
+    );
+  }
+  render();
+}
+
+function scoreLocalFridge() {
+  return home
+    .map((meal) => {
+      const mealIngredients = [];
+      for (let i = 1; i <= 20; i++) {
+        const ing = meal["strIngredient" + i]?.trim();
+        if (ing) mealIngredients.push(ing.toLowerCase());
+      }
+      const matched = fridge.filter((f) => {
+        const q = f.toLowerCase();
+        return mealIngredients.some(
+          (mi) => mi === q || mi.includes(q) || q.includes(mi),
+        );
+      });
+      return { ...meal, _matched: matched, _totalFridge: fridge.length };
+    })
+    .filter((m) =>
+      state.fridgeExact
+        ? m._matched.length === fridge.length
+        : m._matched.length > 0,
+    )
+    .filter((m) => !state.cuisine || m.strArea === state.cuisine)
+    .sort((a, b) => b._matched.length - a._matched.length);
+}
+
+async function runFridgeMatch() {
+  const id = ++request;
+  page = 1;
+  setCuisineValue(state.cuisine);
+  $("#section-title").textContent = "From your fridge";
+  if (!fridge.length) {
+    meals = [];
+    render();
+    renderStatus(
+      "Add one or more ingredients above (or tap a quick-add staple) to discover matching recipes.",
+    );
+    return;
+  }
+
+  renderSkeletons();
+  renderStatus(
+    `Matching recipes with ${fridge.length} fridge ${fridge.length === 1 ? "ingredient" : "ingredients"}…`,
+  );
+
+  try {
+    const requests = fridge.map((name) =>
+      fetchMeals("filter.php?i=" + encodeURIComponent(name)),
+    );
+    if (state.cuisine)
+      requests.push(
+        fetchMeals("filter.php?a=" + encodeURIComponent(state.cuisine)),
+      );
+    const responses = await Promise.all(requests);
+    if (id !== request || state.mode !== "fridge") return;
+
+    const areaIds = state.cuisine
+      ? new Set(responses.pop().map((m) => m.idMeal))
+      : null;
+    const byId = new Map();
+
+    responses.forEach((list, idx) => {
+      const ingName = fridge[idx];
+      for (const raw of list) {
+        if (areaIds && !areaIds.has(raw.idMeal)) continue;
+        const existing = byId.get(raw.idMeal);
+        if (existing) {
+          if (!existing._matched.includes(ingName))
+            existing._matched.push(ingName);
+        } else {
+          const base =
+            collection.find((item) => item.idMeal === raw.idMeal) || raw;
+          byId.set(raw.idMeal, {
+            ...base,
+            ...(state.cuisine && !base.strArea
+              ? { strArea: state.cuisine }
+              : {}),
+            _matched: [ingName],
+            _totalFridge: fridge.length,
+          });
+        }
       }
     });
+
+    let ranked = [...byId.values()];
+    if (state.fridgeExact) {
+      ranked = ranked.filter((m) => m._matched.length === fridge.length);
+    }
+    ranked.sort(
+      (a, b) =>
+        b._matched.length - a._matched.length ||
+        a.strMeal.localeCompare(b.strMeal),
+    );
+    meals = ranked;
+
+    const exactCount = ranked.filter(
+      (m) => m._matched.length === fridge.length,
+    ).length;
+    if (!ranked.length) {
+      renderStatus(
+        state.fridgeExact
+          ? "No recipes contain every ingredient together."
+          : "No recipes matched those ingredients.",
+        state.fridgeExact ? "Show partial matches" : "Clear fridge",
+        state.fridgeExact
+          ? () => {
+              state.fridgeExact = false;
+              $("#match-best").setAttribute("aria-pressed", "true");
+              $("#match-exact").setAttribute("aria-pressed", "false");
+              runFridgeMatch();
+            }
+          : () => {
+              fridge = [];
+              saveFridge();
+              renderFridgeBasket();
+              renderFridgeStaples();
+              runFridgeMatch();
+            },
+      );
+    } else if (state.cuisine) {
+      renderStatus(
+        `Found ${ranked.length} ${state.cuisine} ${ranked.length === 1 ? "recipe" : "recipes"} (${exactCount} exact ${exactCount === 1 ? "match" : "matches"}).`,
+      );
+    } else {
+      renderStatus(
+        `Found ${ranked.length} ${ranked.length === 1 ? "recipe" : "recipes"} — ${exactCount} exact ${exactCount === 1 ? "match" : "matches"}.`,
+      );
+    }
+  } catch {
+    if (id !== request || state.mode !== "fridge") return;
+    meals = scoreLocalFridge();
+    renderStatus(
+      meals.length
+        ? "Showing matches from the local collection."
+        : "Could not reach the recipe service.",
+      "Try again",
+      runFridgeMatch,
+    );
   }
+  render();
 }
 
-function renderPaginatedRecipes() {
-  recipeContainer.innerHTML = "";
+async function browse() {
+  const id = ++request;
+  page = 1;
+  const { category, cuisine, query } = state;
+  const hasFilters = category !== "All" || Boolean(cuisine) || Boolean(query);
 
-  const startIndex = (currentPage - 1) * recipesPerPage;
-  const endIndex = startIndex + recipesPerPage;
-  const paginatedItems = currentRecipes.slice(startIndex, endIndex);
+  $("#status").replaceChildren();
+  $("#section-title").textContent = query
+    ? `Results for “${query}”`
+    : "Recipe collection";
+  $("#clear-search").hidden = !$("#query").value;
+  setCuisineValue(cuisine);
+  for (const chip of $("#filters").children) {
+    chip.setAttribute(
+      "aria-pressed",
+      String(chip.value === (query ? "" : category)),
+    );
+  }
 
-  if (paginatedItems.length === 0) {
-    recipeContainer.innerHTML = `
-            <div class="col-span-full py-12 flex flex-col items-center justify-center text-center">
-                <div class="w-16 h-16 bg-amber-50 dark:bg-slate-900 text-amber-500 rounded-full flex items-center justify-center mb-4 text-2xl border border-amber-100/50 dark:border-slate-800">
-                    <i class="fa-solid fa-utensils"></i>
-                </div>
-                <h3 class="text-lg font-serif font-bold text-slate-850 dark:text-slate-200 mb-1">No Recipes Found</h3>
-                <p class="text-sm text-slate-500 dark:text-slate-400 max-w-xs">Try selecting another filter or searching for something else!</p>
-            </div>
-        `;
-    renderPaginationControls();
+  if (!hasFilters) {
+    meals = home;
+    render();
     return;
   }
 
-  paginatedItems.forEach((recipe) => addMealToDOM(recipe));
-  renderPaginationControls();
-  matchCardHeight();
-}
+  const local = home.filter((meal) => {
+    if (query)
+      return (
+        meal.strMeal.toLowerCase().includes(query.toLowerCase()) ||
+        (meal.strTags || "").toLowerCase().includes(query.toLowerCase())
+      );
+    if (category !== "All" && meal.strCategory !== category) return false;
+    if (cuisine && meal.strArea !== cuisine) return false;
+    return true;
+  });
 
-function renderPaginationControls() {
-  paginationContainer.innerHTML = "";
-
-  const totalPages = Math.ceil(currentRecipes.length / recipesPerPage);
-  if (totalPages <= 1) {
-    return;
+  if (local.length) {
+    meals = local;
+    render();
+    renderStatus("Searching recipes…");
+  } else {
+    renderSkeletons();
+    renderStatus("Searching recipes…");
   }
 
-  const prevBtn = document.createElement("button");
-  prevBtn.className =
-    "w-10 h-10 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-amber-500 dark:hover:bg-amber-500 hover:text-white dark:hover:text-slate-950 transition-all duration-200 flex items-center justify-center cursor-pointer border-none outline-none disabled:opacity-40 disabled:cursor-not-allowed";
-  prevBtn.innerHTML = '<i class="fa-solid fa-chevron-left text-xs"></i>';
-  prevBtn.disabled = currentPage === 1;
-  prevBtn.addEventListener("click", () => {
-    if (currentPage > 1) {
-      currentPage--;
-      renderPaginatedRecipes();
-      window.scrollTo({
-        top: recipeContainer.offsetTop - 120,
-        behavior: "smooth",
-      });
+  try {
+    let results;
+    if (query) {
+      results = await fetchMeals("search.php?s=" + encodeURIComponent(query));
+    } else if (category !== "All" && cuisine) {
+      const [byCat, byArea] = await Promise.all([
+        fetchMeals("filter.php?c=" + encodeURIComponent(category)),
+        fetchMeals("filter.php?a=" + encodeURIComponent(cuisine)),
+      ]);
+      const areaIds = new Set(byArea.map((m) => m.idMeal));
+      results = byCat.filter((m) => areaIds.has(m.idMeal));
+    } else if (category !== "All") {
+      results = await fetchMeals(
+        "filter.php?c=" + encodeURIComponent(category),
+      );
+    } else {
+      results = await fetchMeals("filter.php?a=" + encodeURIComponent(cuisine));
     }
-  });
-  paginationContainer.appendChild(prevBtn);
-
-  const pageIndicator = document.createElement("span");
-  pageIndicator.className =
-    "px-4 py-2 text-xs font-bold text-slate-700 dark:text-slate-300 bg-slate-150/50 dark:bg-slate-950 rounded-full select-none";
-  pageIndicator.textContent = `Page ${currentPage} of ${totalPages}`;
-  paginationContainer.appendChild(pageIndicator);
-
-  const nextBtn = document.createElement("button");
-  nextBtn.className =
-    "w-10 h-10 rounded-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400 hover:bg-amber-500 dark:hover:bg-amber-500 hover:text-white dark:hover:text-slate-950 transition-all duration-200 flex items-center justify-center cursor-pointer border-none outline-none disabled:opacity-40 disabled:cursor-not-allowed";
-  nextBtn.innerHTML = '<i class="fa-solid fa-chevron-right text-xs"></i>';
-  nextBtn.disabled = currentPage === totalPages;
-  nextBtn.addEventListener("click", () => {
-    if (currentPage < totalPages) {
-      currentPage++;
-      renderPaginatedRecipes();
-      window.scrollTo({
-        top: recipeContainer.offsetTop - 120,
-        behavior: "smooth",
-      });
+    if (id !== request || state.mode !== "browse") return;
+    meals = results.map(
+      (meal) =>
+        collection.find((item) => item.idMeal === meal.idMeal) || {
+          ...meal,
+          ...(category !== "All" && !meal.strCategory
+            ? { strCategory: category }
+            : {}),
+          ...(cuisine && !meal.strArea ? { strArea: cuisine } : {}),
+        },
+    );
+    if (!meals.length) {
+      const msg =
+        cuisine && category === "All" && !query
+          ? `No recipes listed for ${cuisine} yet.`
+          : "No recipes found. Try another name or filter.";
+      renderStatus(msg, "Clear filters", resetFilters);
+    } else if (category !== "All" && cuisine) {
+      renderStatus(
+        `Showing ${meals.length} ${cuisine} ${category.toLowerCase()} ${meals.length === 1 ? "recipe" : "recipes"}.`,
+        "Clear filters",
+        resetFilters,
+      );
+    } else {
+      renderStatus("");
     }
-  });
-  paginationContainer.appendChild(nextBtn);
+  } catch {
+    if (id !== request || state.mode !== "browse") return;
+    meals = local;
+    renderStatus(
+      local.length
+        ? "Showing matches from the local collection."
+        : "The recipe service is unavailable.",
+      "Try again",
+      browse,
+    );
+  }
+  page = 1;
+  render();
 }
 
-function handleSearch() {
-  const searchTerm = searchInput.value.trim();
-  if (searchTerm !== "") {
-    fetchRecipes(searchTerm);
-    recomText.style.display = "none";
-    searchText.innerHTML = `
-            <h2 class="text-xl md:text-2xl font-serif font-bold text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <i class="fa-solid fa-magnifying-glass text-amber-500 text-lg"></i>
-                <span>Results for "${searchTerm}"</span>
-            </h2>
-        `;
-    selectedFilter = null;
-    renderSidebarFilters();
+function formatSteps(instructions) {
+  const raw = (instructions || "")
+    .split(/\r?\n+/)
+    .map((line) =>
+      line.replace(/^(?:step\s*\d+[:.\-\s]*|\d+[.)]\s*)/i, "").trim(),
+    )
+    .filter((line) => line.length > 2);
+  const steps = raw.length ? raw : [instructions || ""];
+  const ol = element("ol", "", "method-steps");
+  steps.forEach((text, index) => {
+    const li = element("li");
+    const num = element("span", String(index + 1), "step-num");
+    num.setAttribute("aria-hidden", "true");
+    const body = element("div", "", "step-body");
+    const colonMatch = text.match(/^([^:]{3,42}):\s+([\s\S]+)$/);
+    if (colonMatch) {
+      body.append(
+        element("strong", colonMatch[1].trim(), "step-title"),
+        element("span", colonMatch[2].trim()),
+      );
+    } else {
+      body.append(element("span", text));
+    }
+    li.append(num, body);
+    ol.append(li);
+  });
+  return { list: ol, count: steps.length };
+}
+
+function displayRecipe(meal) {
+  const layout = element("div", "", "detail-layout");
+  const media = element("div", "", "detail-media");
+  const header = element("div", "", "detail-header");
+  const content = element("div", "", "detail-content");
+
+  const title = element("h2", meal.strMeal);
+  title.id = "detail-title";
+  header.append(element("p", metadata(meal), "eyebrow"), title);
+
+  const method = formatSteps(meal.strInstructions);
+
+  const ingredients = [];
+  const list = element("ul", "", "ingredient-list");
+  let checkedCount = 0;
+
+  const prepWrap = element("div", "", "prep-wrap");
+  const prepLabel = element("div", "", "prep-label");
+  const prepCountEl = element("span", "");
+  const prepHintEl = element("span", "Check off as you go");
+  prepLabel.append(prepCountEl, prepHintEl);
+  const prepTrack = element("div", "", "prep-track");
+  const prepFill = element("div", "", "prep-fill");
+  prepTrack.append(prepFill);
+  prepWrap.append(prepLabel, prepTrack);
+
+  function updatePrep() {
+    const total = ingredients.length || 1;
+    prepCountEl.textContent = `${checkedCount} of ${ingredients.length} prepped`;
+    prepFill.style.width = Math.round((checkedCount / total) * 100) + "%";
+  }
+
+  for (let i = 1; i <= 20; i++) {
+    const ingredient = meal["strIngredient" + i]?.trim();
+    if (!ingredient) continue;
+    const measure = meal["strMeasure" + i]?.trim() || "";
+    const text = [measure, ingredient].filter(Boolean).join(" ");
+    ingredients.push(text);
+    const li = element("li");
+    const row = element("div", "", "ingredient-row");
+    const btn = element("button", "", "ingredient-item");
+    btn.type = "button";
+    btn.setAttribute("aria-pressed", "false");
+    const box = element("span", "✓", "ingredient-box");
+    box.setAttribute("aria-hidden", "true");
+    const textWrap = element("span", "", "ingredient-text");
+    textWrap.append(element("span", ingredient, "ingredient-name"));
+    if (measure)
+      textWrap.append(element("span", measure, "ingredient-measure"));
+    btn.append(box, makeThumb(ingredient, "ingredient-thumb", 42), textWrap);
+    btn.onclick = () => {
+      const next = btn.getAttribute("aria-pressed") !== "true";
+      btn.setAttribute("aria-pressed", String(next));
+      checkedCount += next ? 1 : -1;
+      updatePrep();
+    };
+    row.append(btn);
+
+    if (isInFridge(ingredient)) {
+      row.append(element("span", "In fridge", "in-fridge-pill"));
+    }
+
+    const infoData = ingredientMap.get(ingredient.toLowerCase());
+    const infoBtn = element("button", "i", "ingredient-info-btn");
+    infoBtn.type = "button";
+    infoBtn.setAttribute("aria-label", "About " + ingredient);
+    infoBtn.setAttribute("aria-expanded", "false");
+    const descBox = element("div", "", "ingredient-desc");
+    descBox.hidden = true;
+    const descText = infoData?.strDescription
+      ? infoData.strDescription.split(/\r?\n/)[0].slice(0, 260) +
+        (infoData.strDescription.length > 260 ? "…" : "")
+      : `Find more recipes that use ${ingredient}.`;
+    const findBtn = element("button", `Use ${ingredient} in fridge matcher →`);
+    findBtn.type = "button";
+    findBtn.onclick = () => {
+      $("#detail").close();
+      addFridgeIngredient(ingredient);
+      setMode("fridge");
+      $("#recipes").scrollIntoView();
+    };
+    descBox.append(element("span", descText), findBtn);
+    infoBtn.onclick = () => {
+      const open = descBox.hidden;
+      descBox.hidden = !open;
+      infoBtn.setAttribute("aria-expanded", String(open));
+    };
+    row.append(infoBtn);
+
+    li.append(row, descBox);
+    list.append(li);
+  }
+
+  const stats = element("div", "", "detail-stats");
+  stats.append(
+    element(
+      "span",
+      `${ingredients.length} ${ingredients.length === 1 ? "ingredient" : "ingredients"}`,
+    ),
+    element("span", "·", "stat-dot"),
+    element("span", `${method.count} ${method.count === 1 ? "step" : "steps"}`),
+  );
+  header.append(stats);
+
+  if (meal.strTags) {
+    const tags = meal.strTags
+      .split(",")
+      .map((t) => t.trim())
+      .filter(Boolean);
+    if (tags.length) {
+      const tagRow = element("div", "", "recipe-tags");
+      for (const tag of tags) {
+        const tagBtn = element("button", "#" + tag, "recipe-tag");
+        tagBtn.type = "button";
+        tagBtn.onclick = () => {
+          $("#detail").close();
+          state.query = tag;
+          state.category = "All";
+          state.cuisine = "";
+          $("#query").value = tag;
+          setMode("browse");
+          $("#recipes").scrollIntoView();
+        };
+        tagRow.append(tagBtn);
+      }
+      header.append(tagRow);
+    }
+  }
+
+  if (ingredients.length) {
+    updatePrep();
+    header.append(prepWrap);
+  }
+
+  const links = element("div", "", "detail-links");
+  if (meal.strYoutube?.startsWith("https://")) {
+    const link = element(
+      "a",
+      "Watch the recipe ↗",
+      "detail-link-btn accent-link",
+    );
+    link.href = meal.strYoutube;
+    link.target = "_blank";
+    link.rel = "noopener";
+    links.append(link);
+  }
+  if (meal.strSource?.startsWith("https://")) {
+    const srcLink = element("a", "Original source ↗", "detail-link-btn");
+    srcLink.href = meal.strSource;
+    srcLink.target = "_blank";
+    srcLink.rel = "noopener";
+    links.append(srcLink);
+  }
+  if (links.children.length) header.append(links);
+
+  media.append(photo(meal, "detail-photo"), header);
+
+  const ingHead = element("div", "", "ingredients-head");
+  const copyBtn = element("button", "Copy ingredients", "copy-btn");
+  copyBtn.type = "button";
+  copyBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(ingredients.join("\n"));
+      copyBtn.textContent = "Copied!";
+    } catch {
+      copyBtn.textContent = "Copy failed";
+    }
+    setTimeout(() => {
+      copyBtn.textContent = "Copy ingredients";
+    }, 1800);
+  };
+  ingHead.append(element("h3", "Ingredients", "detail-section-title"), copyBtn);
+
+  const methodSec = element("section", "", "method-section");
+  methodSec.append(
+    element("h3", "Method", "detail-section-title"),
+    method.list,
+  );
+
+  content.append(ingHead, list, methodSec);
+  layout.append(media, content);
+  $("#detail-body").replaceChildren(layout);
+}
+
+async function openRecipe(meal) {
+  const id = ++detailRequest;
+  const dialog = $("#detail");
+  const message = element("h2", meal.strMeal);
+  message.id = "detail-title";
+  const box = element("div", "", "detail-copy");
+  box.append(message, element("p", "Loading recipe…"));
+  $("#detail-body").replaceChildren(box);
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  try {
+    const recipe = meal.strInstructions
+      ? meal
+      : (
+          await fetchMeals("lookup.php?i=" + encodeURIComponent(meal.idMeal))
+        )[0];
+    if (!recipe) throw new Error("Recipe not found");
+    if (id === detailRequest && dialog.open) displayRecipe(recipe);
+  } catch {
+    if (id !== detailRequest || !dialog.open) return;
+    const retry = element("button", "Try again", "primary");
+    retry.type = "button";
+    retry.onclick = () => openRecipe(meal);
+    box.replaceChildren(
+      message,
+      element("p", "The recipe could not be loaded."),
+      retry,
+    );
   }
 }
 
-searchBtn.addEventListener("click", handleSearch);
-searchInput.addEventListener("keypress", (e) => {
-  if (e.key === "Enter") {
-    handleSearch();
+function describeMeal(meal) {
+  const items = [];
+  for (let i = 1; i <= 20 && items.length < 3; i++) {
+    const ing = meal["strIngredient" + i]?.trim();
+    if (ing) items.push(ing.toLowerCase());
+  }
+  const kind = [meal.strArea, meal.strCategory?.toLowerCase()]
+    .filter(Boolean)
+    .join(" ");
+  const lead = kind ? `A ${kind} favourite` : "A flavourful dish";
+  if (!items.length) return `${lead} from our kitchen.`;
+  const list =
+    items.length === 1
+      ? items[0]
+      : `${items.slice(0, -1).join(", ")} and ${items[items.length - 1]}`;
+  return `${lead} made with ${list}.`;
+}
+
+function renderFeatured(meal) {
+  featured = meal;
+  const title = $("#featured-title");
+  title.replaceChildren();
+  const words = meal.strMeal.trim().split(/\s+/);
+  const last = words.pop();
+  if (words.length) {
+    title.append(
+      document.createTextNode(words.join(" ")),
+      document.createElement("br"),
+    );
+  }
+  title.append(element("em", last + "."));
+  $(".feature .description").textContent = describeMeal(meal);
+  const pill = $("#featured-pill");
+  if (pill) {
+    const meta = metadata(meal);
+    pill.textContent = meta;
+    pill.hidden = !meta;
+  }
+  const img = $(".feature-photo");
+  img.src = meal.strMealThumb;
+  img.alt = meal.strMeal;
+}
+
+async function bootstrapCatalog() {
+  const [catsRes, catListRes, areasRes, ingRes] = await Promise.allSettled([
+    fetchJson("categories.php"),
+    fetchMeals("list.php?c=list"),
+    fetchMeals("list.php?a=list"),
+    fetchMeals("list.php?i=list"),
+  ]);
+
+  if (
+    catsRes.status === "fulfilled" &&
+    Array.isArray(catsRes.value.categories)
+  ) {
+    categoryData = catsRes.value.categories;
+    allCategories = categoryData.map((c) => c.strCategory).filter(Boolean);
+    renderCategoryChips();
+    if (state.mode === "categories") renderCategoriesGrid();
+  } else if (catListRes.status === "fulfilled" && catListRes.value.length) {
+    allCategories = catListRes.value.map((c) => c.strCategory).filter(Boolean);
+    renderCategoryChips();
+  }
+
+  if (areasRes.status === "fulfilled" && areasRes.value.length) {
+    allAreas = areasRes.value
+      .map((a) => a.strArea)
+      .filter((a) => a && a !== "Unknown");
+    renderCuisineOptions($("#cuisine-search").value);
+  }
+
+  if (ingRes.status === "fulfilled" && ingRes.value.length) {
+    allIngredients = ingRes.value.filter((i) => i.strIngredient);
+    ingredientMap.clear();
+    for (const item of allIngredients) {
+      ingredientMap.set(item.strIngredient.toLowerCase(), item);
+    }
+    if (document.activeElement === $("#fridge-input")) {
+      renderFridgeSuggestions($("#fridge-input").value);
+    }
+  }
+}
+
+// Event bindings
+$("#close").onclick = () => $("#detail").close();
+$("#detail").onclick = (event) => {
+  if (event.target !== $("#detail")) return;
+  const rect = event.target.getBoundingClientRect();
+  if (
+    event.clientX < rect.left ||
+    event.clientX > rect.right ||
+    event.clientY < rect.top ||
+    event.clientY > rect.bottom
+  )
+    event.target.close();
+};
+
+$("#featured").onclick = () => openRecipe(featured);
+$("#shuffle-featured").onclick = async () => {
+  const btn = $("#shuffle-featured");
+  btn.disabled = true;
+  btn.textContent = "Picking…";
+  try {
+    apiCache.delete("random.php");
+    const [randomMeal] = await fetchMeals("random.php");
+    if (randomMeal && randomMeal.idMeal !== featured.idMeal) {
+      renderFeatured(randomMeal);
+    } else {
+      const pool = collection.filter((m) => m.idMeal !== featured.idMeal);
+      renderFeatured(
+        pool[Math.floor(Math.random() * pool.length)] || collection[0],
+      );
+    }
+  } catch {
+    const pool = collection.filter((m) => m.idMeal !== featured.idMeal);
+    renderFeatured(
+      pool[Math.floor(Math.random() * pool.length)] || collection[0],
+    );
+  } finally {
+    btn.disabled = false;
+    const icon = element("span", "↻", "spin-icon");
+    icon.setAttribute("aria-hidden", "true");
+    btn.replaceChildren(document.createTextNode("Surprise me "), icon);
+  }
+};
+
+for (const tab of document.querySelectorAll(".mode-tab")) {
+  tab.onclick = () => setMode(tab.dataset.mode);
+}
+
+$("#cuisine").onclick = () => toggleCuisineMenu();
+$("#cuisine").onkeydown = (event) => {
+  if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    event.preventDefault();
+    toggleCuisineMenu(true);
+  } else if (event.key === "Escape") {
+    toggleCuisineMenu(false);
+  }
+};
+$("#cuisine-search").oninput = (event) =>
+  renderCuisineOptions(event.target.value);
+$("#cuisine-search").onkeydown = (event) => {
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    $("#cuisine-options").querySelector(".select-option")?.focus();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    toggleCuisineMenu(false);
+    $("#cuisine").focus();
+  }
+};
+$("#cuisine-options").onkeydown = (event) => {
+  const options = [...$("#cuisine-options").querySelectorAll(".select-option")];
+  const index = options.indexOf(document.activeElement);
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    options[(index + 1) % options.length]?.focus();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    if (index === 0) $("#cuisine-search").focus();
+    else options[(index - 1 + options.length) % options.length]?.focus();
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    toggleCuisineMenu(false);
+    $("#cuisine").focus();
+  }
+};
+
+$("#fridge-input").oninput = (event) =>
+  renderFridgeSuggestions(event.target.value);
+$("#fridge-input").onkeydown = (event) => {
+  const list = $("#fridge-suggestions");
+  if (event.key === "Enter") {
+    event.preventDefault();
+    const first = !list.hidden
+      ? list.querySelector(".fridge-suggestion")
+      : null;
+    if (first) first.click();
+    else addFridgeIngredient($("#fridge-input").value);
+  } else if (event.key === "ArrowDown" && !list.hidden) {
+    event.preventDefault();
+    list.querySelector(".fridge-suggestion")?.focus();
+  } else if (event.key === "Escape") {
+    list.hidden = true;
+    $("#fridge-input").setAttribute("aria-expanded", "false");
+  }
+};
+$("#fridge-suggestions").onkeydown = (event) => {
+  const opts = [
+    ...$("#fridge-suggestions").querySelectorAll(".fridge-suggestion"),
+  ];
+  const index = opts.indexOf(document.activeElement);
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    opts[(index + 1) % opts.length]?.focus();
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    if (index === 0) $("#fridge-input").focus();
+    else opts[(index - 1 + opts.length) % opts.length]?.focus();
+  } else if (event.key === "Escape") {
+    $("#fridge-suggestions").hidden = true;
+    $("#fridge-input").focus();
+  }
+};
+$("#fridge-add").onclick = () => addFridgeIngredient($("#fridge-input").value);
+$("#fridge-clear").onclick = () => {
+  fridge = [];
+  saveFridge();
+  renderFridgeBasket();
+  renderFridgeStaples();
+  if (state.mode === "fridge") runFridgeMatch();
+};
+$("#match-best").onclick = () => {
+  state.fridgeExact = false;
+  $("#match-best").setAttribute("aria-pressed", "true");
+  $("#match-exact").setAttribute("aria-pressed", "false");
+  runFridgeMatch();
+};
+$("#match-exact").onclick = () => {
+  state.fridgeExact = true;
+  $("#match-exact").setAttribute("aria-pressed", "true");
+  $("#match-best").setAttribute("aria-pressed", "false");
+  runFridgeMatch();
+};
+
+document.addEventListener("click", (event) => {
+  if (
+    !$("#cuisine-select").contains(event.target) &&
+    !$("#cuisine-menu").hidden
+  ) {
+    toggleCuisineMenu(false);
+  }
+  if (
+    !$(".fridge-input-wrap").contains(event.target) &&
+    !$("#fridge-suggestions").hidden
+  ) {
+    $("#fridge-suggestions").hidden = true;
+    $("#fridge-input").setAttribute("aria-expanded", "false");
   }
 });
 
-async function fetchRecipes(query) {
-  showSkeletons();
-  try {
-    const response = await fetch(
-      `https://www.themealdb.com/api/json/v1/1/search.php?s=${encodeURIComponent(query)}`,
-    );
-    const data = await response.json();
-    recipeContainer.innerHTML = "";
-
-    if (data.meals) {
-      currentRecipes = data.meals;
-      currentPage = 1;
-      renderPaginatedRecipes();
-    } else {
-      currentRecipes = [];
-      renderPaginatedRecipes();
-    }
-  } catch (error) {
-    console.error(error);
-    showErrorState("fetchRecipes", query);
+$("#query").oninput = () => {
+  $("#clear-search").hidden = !$("#query").value;
+};
+$("#clear-search").onclick = () => {
+  $("#query").value = "";
+  $("#clear-search").hidden = true;
+  if (state.query) {
+    state.query = "";
+    setMode("browse");
   }
-}
-
-async function openRecipeModal(id) {
-  try {
-    const response = await fetch(
-      `https://www.themealdb.com/api/json/v1/1/lookup.php?i=${id}`,
-    );
-    const data = await response.json();
-    const meal = data.meals[0];
-
-    let ingredientsList = "";
-    for (let i = 1; i <= 20; i++) {
-      const ingredient = meal[`strIngredient${i}`];
-      const measure = meal[`strMeasure${i}`];
-
-      if (ingredient && ingredient.trim() !== "") {
-        ingredientsList += `
-                    <li class="flex items-start gap-2.5 text-slate-600 dark:text-slate-400 text-sm py-1 group select-none">
-                        <span class="w-5 h-5 rounded-md border border-amber-200 dark:border-amber-900/50 bg-amber-50/50 dark:bg-amber-900/20 flex items-center justify-center text-amber-650 dark:text-amber-500 shrink-0 text-[10px] group-hover:bg-amber-100 dark:group-hover:bg-amber-900/40 transition-colors duration-200">
-                            <i class="fa-solid fa-check"></i>
-                        </span>
-                        <span><strong class="text-slate-800 dark:text-slate-200 font-semibold">${measure ? measure.trim() + " " : ""}</strong>${ingredient.trim()}</span>
-                    </li>
-                `;
-      }
-    }
-
-    recipeDetailsContent.innerHTML = `
-            <div class="md:w-1/2 relative bg-slate-900 min-h-[350px] md:min-h-0 flex flex-col justify-end border-b md:border-b-0 md:border-r border-slate-100 dark:border-slate-800">
-                <img src="${meal.strMealThumb}" alt="${meal.strMeal}" class="absolute inset-0 w-full h-full object-cover opacity-80 dark:opacity-65">
-                <div class="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/40 to-transparent"></div>
-                <div class="relative p-6 md:p-8 text-white z-10">
-                    <span class="inline-block px-3 py-1 bg-amber-500 text-slate-950 text-[10px] font-bold rounded-full uppercase tracking-wider mb-3.5 shadow-sm">${meal.strCategory || "Recipe"}</span>
-                    <h2 class="text-3xl md:text-4xl font-serif font-bold leading-tight mb-3 text-white">${meal.strMeal}</h2>
-                    <p class="text-slate-350 text-xs flex items-center gap-1.5 mb-6">
-                        <i class="fa-solid fa-globe text-amber-400"></i> ${meal.strArea || "International"} Cuisine
-                    </p>
-                    ${
-                      meal.strYoutube
-                        ? `
-                        <a href="${meal.strYoutube}" target="_blank" class="inline-flex items-center justify-center gap-2 w-full md:w-auto px-5 py-3 bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold rounded-xl shadow-md transition-all duration-200 active:scale-95 cursor-pointer">
-                            <i class="fa-brands fa-youtube text-base"></i>
-                            <span>Watch YouTube Tutorial</span>
-                        </a>
-                    `
-                        : ""
-                    }
-                </div>
-            </div>
-            
-            <div class="md:w-1/2 p-6 md:p-8 overflow-y-auto flex flex-col h-full scrollbar-none">
-                <div class="mb-6">
-                    <h3 class="text-base font-serif font-bold text-slate-855 dark:text-slate-200 mb-3.5 flex items-center gap-2 border-b border-slate-150 dark:border-slate-800 pb-2">
-                        <i class="fa-solid fa-carrot text-amber-500"></i>
-                        <span>Ingredients Checklist</span>
-                    </h3>
-                    <ul class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-1">
-                        ${ingredientsList}
-                    </ul>
-                </div>
-                
-                <div class="border-t border-slate-100 dark:border-slate-800 pt-6">
-                    <h3 class="text-base font-serif font-bold text-slate-855 dark:text-slate-200 mb-3.5 flex items-center gap-2 border-b border-slate-150 dark:border-slate-800 pb-2">
-                        <i class="fa-solid fa-list-check text-amber-500"></i>
-                        <span>Preparation Instructions</span>
-                    </h3>
-                    <div class="text-sm text-slate-600 dark:text-slate-300 leading-relaxed whitespace-pre-line space-y-3">
-                        ${meal.strInstructions.split("\r\n\r\n").join("\n\n")}
-                    </div>
-                </div>
-            </div>
-        `;
-
-    openModal();
-  } catch (error) {
-    console.error(error);
+  $("#query").focus();
+};
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey)
+    return;
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || $("#detail").open) return;
+  event.preventDefault();
+  $("#query").focus();
+});
+$("#search").onsubmit = (event) => {
+  event.preventDefault();
+  const query = $("#query").value.trim();
+  state.query = query;
+  if (query) {
+    state.category = "All";
+    state.cuisine = "";
   }
+  setMode("browse");
+  $("#recipes").scrollIntoView();
+};
+
+function setTheme(dark) {
+  document.documentElement.classList.toggle("dark", dark);
+  $("#theme").setAttribute("aria-pressed", dark);
 }
-
-function addMealToDOM(recipe) {
-  const cardSubtitle = recipe.strArea
-    ? `${recipe.strCategory || "Recipe"} &bull; ${recipe.strArea}`
-    : `${recipe.strCategory || "Recipe"}`;
-
-  const cardEl = document.createElement("div");
-  cardEl.className =
-    "card group bg-white dark:bg-slate-900 rounded-2xl overflow-hidden border border-slate-200/50 dark:border-slate-800/80 shadow-sm hover:shadow-[0_8px_30px_rgba(245,158,11,0.08)] dark:hover:shadow-[0_8px_30px_rgba(0,0,0,0.35)] hover:border-amber-200/50 dark:hover:border-amber-900/50 hover:-translate-y-1 transition-all duration-300 flex flex-col cursor-pointer relative w-full max-w-lg";
-  cardEl.setAttribute("data-id", recipe.idMeal);
-
-  cardEl.innerHTML = `
-        <div class="relative overflow-hidden flex-grow h-0 bg-slate-100 dark:bg-slate-800">
-            <img src="${recipe.strMealThumb}" alt="${recipe.strMeal}" class="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500 opacity-90 dark:opacity-75 group-hover:opacity-100">
-            <div class="absolute inset-0 bg-gradient-to-t from-slate-900/40 via-transparent to-transparent opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-end p-4">
-                <span class="text-white text-xs font-semibold flex items-center gap-1 shadow-sm">
-                    <i class="fa-solid fa-utensils text-amber-400"></i> Open Recipe
-                </span>
-            </div>
-        </div>
-        <div class="p-5 flex flex-col shrink-0">
-            <span class="inline-block text-[10px] font-bold tracking-wider text-amber-600 dark:text-amber-500 uppercase mb-1.5">${cardSubtitle}</span>
-            <h3 class="font-sans text-base font-bold text-slate-855 dark:text-slate-200 leading-snug group-hover:text-amber-600 dark:group-hover:text-amber-400 transition-colors duration-200 mb-2">${recipe.strMeal}</h3>
-            <button class="view-btn mt-auto w-full py-2 bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-600 hover:to-orange-600 text-white text-xs font-semibold rounded-xl shadow-sm transition-all duration-200 cursor-pointer flex items-center justify-center gap-1.5 border-none outline-none">
-                <span>View Recipe</span>
-                <i class="fa-solid fa-arrow-right text-[10px]"></i>
-            </button>
-        </div>
-    `;
-
-  cardEl.addEventListener("click", () => {
-    openRecipeModal(recipe.idMeal);
-  });
-
-  const viewBtn = cardEl.querySelector(".view-btn");
-  viewBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    openRecipeModal(recipe.idMeal);
-  });
-
-  recipeContainer.appendChild(cardEl);
-}
-
-async function fetchFavMeals() {
-  showSkeletons();
+let preferredTheme;
+try {
+  preferredTheme = localStorage.getItem("theme");
+} catch {}
+setTheme(
+  preferredTheme
+    ? preferredTheme === "dark"
+    : matchMedia("(prefers-color-scheme: dark)").matches,
+);
+$("#theme").onclick = () => {
+  const dark = !document.documentElement.classList.contains("dark");
+  setTheme(dark);
   try {
-    const response = await fetch(
-      "https://www.themealdb.com/api/json/v1/1/search.php?s=",
-    );
-    const data = await response.json();
-    recipeContainer.innerHTML = "";
-    if (data.meals) {
-      const shuffled = [...data.meals].sort(() => 0.5 - Math.random());
-      currentRecipes = shuffled;
-      currentPage = 1;
-      renderPaginatedRecipes();
-    } else {
-      currentRecipes = [];
-      renderPaginatedRecipes();
-    }
-  } catch (error) {
-    console.error(error);
-    showErrorState("fetchFavMeals");
-  }
-}
+    localStorage.setItem("theme", dark ? "dark" : "light");
+  } catch {}
+};
 
-async function filterRecipes(param, value) {
-  showSkeletons();
-  try {
-    const response = await fetch(
-      `https://www.themealdb.com/api/json/v1/1/filter.php?${param}=${encodeURIComponent(value)}`,
-    );
-    const data = await response.json();
-    recipeContainer.innerHTML = "";
-
-    if (data.meals) {
-      data.meals.forEach((meal) => {
-        meal.strCategory = value;
-      });
-      currentRecipes = data.meals;
-      currentPage = 1;
-      renderPaginatedRecipes();
-    } else {
-      currentRecipes = [];
-      renderPaginatedRecipes();
-    }
-  } catch (error) {
-    console.error(error);
-    showErrorState("filterRecipes", { param, value });
-  }
-}
-
-renderSidebarFilters();
-fetchFavMeals();
+// Initial render & API hydration
+renderFeatured(featured);
+renderCategoryChips();
+renderCuisineOptions("");
+renderFridgeBasket();
+renderFridgeStaples();
+renderAZBar();
+browse();
+bootstrapCatalog();
